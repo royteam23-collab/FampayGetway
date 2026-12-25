@@ -40,7 +40,6 @@ function jsonRoute(handler) {
 }
 
 app.get(['/', '/health'], jsonRoute(async () => {
-  await withDb(() => undefined, { write: false });
   return { body: { ok: true, service: 'famapp-gateway', time: new Date().toISOString() } };
 }));
 
