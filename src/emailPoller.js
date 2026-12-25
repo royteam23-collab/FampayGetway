@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import { parseFamNotification } from './parser.js';
 import { parseWithAI } from './aiParser.js';
-import { expireOldOrders, matchOrderForTransaction, readDb, writeDb } from './store.js';
+import { expireOldOrders, matchOrderForTransaction, withDb } from './store.js';
 
 const FOLDERS_TO_CHECK = ['[Gmail]/Spam', 'INBOX'];
 
@@ -31,9 +31,8 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
 
   try {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000); // last 24h
-    const db = readDb();
-    if (!Array.isArray(db.processedEmailIds)) db.processedEmailIds = [];
-    let dbChanged = expireOldOrders(db, expiryMinutes);
+    const processedIds = await withDb((db) => new Set(db.processedEmailIds || []), { write: false });
+    const messages = [];
 
     for (const folder of FOLDERS_TO_CHECK) {
       let lock;
@@ -49,51 +48,55 @@ export async function pollGmailOnce({ user, pass, expiryMinutes = 15 }) {
 
         for await (const msg of client.fetch(recentUids, { envelope: true, source: true })) {
           const msgId = msg.envelope?.messageId || `${folder}:${msg.uid}`;
-          if (db.processedEmailIds.includes(msgId)) continue;
+          if (processedIds.has(msgId)) continue;
+          processedIds.add(msgId);
 
           const subject = msg.envelope?.subject || '';
           const rawSource = msg.source ? msg.source.toString('utf8') : '';
           const cleanText = stripHtml(rawSource).slice(0, 3000);
 
-          db.processedEmailIds.push(msgId);
-          if (db.processedEmailIds.length > 500) {
-            db.processedEmailIds = db.processedEmailIds.slice(-300);
-          }
-          dbChanged = true;
-
           let parsed = parseFamNotification({ title: subject, text: cleanText });
           if (!parsed) {
             parsed = await parseWithAI({ title: subject, text: cleanText });
           }
-          if (!parsed) continue;
-
-          const txId = `TX_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-          const transaction = {
-            txId,
-            amount: parsed.amount,
-            sender: parsed.sender,
-            utr: parsed.utr,
-            source: `email:${folder}`,
-            raw: `${subject} | ${parsed.raw.slice(0, 200)}`,
-            receivedAt: new Date().toISOString(),
-            matchedOrderId: null,
-          };
-
-          const matchedOrder = matchOrderForTransaction(db, transaction);
-          if (matchedOrder) {
-            matchedCount++;
-          }
-
-          db.transactions.unshift(transaction);
+          messages.push({ msgId, subject, folder, parsed });
         }
       } finally {
         lock.release();
       }
     }
 
-    if (dbChanged) {
-      writeDb(db);
-    }
+    matchedCount = await withDb((db) => {
+      expireOldOrders(db, expiryMinutes);
+      db.processedEmailIds ??= [];
+      const seenIds = new Set(db.processedEmailIds);
+      let count = 0;
+
+      for (const { msgId, subject, folder, parsed } of messages) {
+        if (seenIds.has(msgId)) continue;
+        seenIds.add(msgId);
+        db.processedEmailIds.push(msgId);
+        if (!parsed) continue;
+
+        const transaction = {
+          txId: `TX_${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+          amount: parsed.amount,
+          sender: parsed.sender,
+          utr: parsed.utr,
+          source: `email:${folder}`,
+          raw: `${subject} | ${parsed.raw.slice(0, 200)}`,
+          receivedAt: new Date().toISOString(),
+          matchedOrderId: null,
+        };
+        if (matchOrderForTransaction(db, transaction)) count++;
+        db.transactions.unshift(transaction);
+      }
+
+      if (db.processedEmailIds.length > 500) {
+        db.processedEmailIds = db.processedEmailIds.slice(-300);
+      }
+      return count;
+    });
   } finally {
     await client.logout().catch(() => {});
   }

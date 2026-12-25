@@ -1,36 +1,56 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import postgres from 'postgres';
 
 const DATA_DIR = path.resolve('data');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
 
-const DEFAULT_DB = {
-  orders: [],
-  transactions: [],
-};
+const connectionUrl = process.env.FAMAPP_DATABASE_URL;
+const sql = connectionUrl
+  ? postgres(connectionUrl, { ssl: 'verify-full', prepare: false, max: 2, connect_timeout: 8, idle_timeout: 20 })
+  : null;
 
-function ensureDb() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(DB_PATH)) {
-    fs.writeFileSync(DB_PATH, JSON.stringify(DEFAULT_DB, null, 2));
-  }
-}
-
-export function readDb() {
-  ensureDb();
+function readLocalDb() {
   try {
-    const raw = fs.readFileSync(DB_PATH, 'utf-8');
-    return JSON.parse(raw);
-  } catch {
-    return { ...DEFAULT_DB };
+    return JSON.parse(fs.readFileSync(DB_PATH, 'utf-8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return { orders: [], transactions: [] };
   }
 }
 
-export function writeDb(db) {
-  ensureDb();
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+function writeLocalDb(db) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const temporaryPath = `${DB_PATH}.${process.pid}.tmp`;
+  fs.writeFileSync(temporaryPath, JSON.stringify(db, null, 2), { mode: 0o600 });
+  fs.renameSync(temporaryPath, DB_PATH);
+}
+
+export async function withDb(operation, { write = true } = {}) {
+  if (!sql) {
+    if (process.env.VERCEL) throw new Error('FAMAPP_DATABASE_URL is required');
+    const state = readLocalDb();
+    const result = operation(state);
+    if (write) writeLocalDb(state);
+    return result;
+  }
+
+  if (!write) {
+    const [row] = await sql`select state from famapp_gateway.store where id = 1`;
+    if (!row) throw new Error('Gateway storage has not been initialized');
+    return operation(row.state);
+  }
+
+  return sql.begin(async (transaction) => {
+    const [row] = await transaction`select state from famapp_gateway.store where id = 1 for update`;
+    if (!row) throw new Error('Gateway storage has not been initialized');
+    const originalState = JSON.stringify(row.state);
+    const result = operation(row.state);
+    if (JSON.stringify(row.state) !== originalState) {
+      await transaction`update famapp_gateway.store set state = ${transaction.json(row.state)} where id = 1`;
+    }
+    return result;
+  });
 }
 
 export function expireOldOrders(db, expiryMinutes = 5) {
